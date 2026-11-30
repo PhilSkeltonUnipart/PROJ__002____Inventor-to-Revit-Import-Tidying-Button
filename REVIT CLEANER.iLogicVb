@@ -1,0 +1,345 @@
+' ============================================================
+' AUTOMATED REVIT GEOMETRY CLEANUP (V0.1.0)
+'
+' Purpose:
+'   - Scans the active Inventor assembly (and nested subassemblies)
+'   - Identifies imported Revit parts containing "Repaired Geometry" /
+'     non-solid GEOSET wireframe & surface bodies (Body.IsSolid = False)
+'   - Deletes non-solid GEOSET bodies, WorkSurfaces, and 3D wireframe
+'     sketches while preserving all physical Solid Bodies (Body.IsSolid = True)
+'   - Wraps changes in an Undo transaction without auto-saving files
+' ============================================================
+
+Option Explicit On
+
+' ============================================================
+' USER CONFIGURATION & TOGGLES (EDIT RULES HERE)
+' ============================================================
+Class RevitCleanupConfig
+    ' --- Diagnostic & UI Toggles (Code-Only) ---
+    Public Shared EnableDiagnosticLog As Boolean = False       ' True = writes .log file next to assembly
+    Public Shared ShowCompletionSummary As Boolean = True      ' True = displays brief summary message box on finish
+    Public Shared ScanSubassemblies As Boolean = True          ' True = recursively cleans parts inside subassemblies
+
+    ' --- Cleanup Targets ---
+    Public Shared DeleteNonSolidBodies As Boolean = True       ' Deletes GEOSET wireframes & non-solid surface bodies (IsSolid = False)
+    Public Shared DeleteWorkSurfaces As Boolean = True         ' Deletes unconsumed WorkSurfaces / Repaired surface nodes
+    Public Shared Delete3DSketches As Boolean = True           ' Deletes imported 3D wireframe sketches (Sketches3D)
+    Public Shared Delete2DSketches As Boolean = False          ' False by default so native feature sketches aren't touched
+
+    ' --- Safety Guards ---
+    Public Shared RequireAtLeastOneSolidBody As Boolean = True ' Skips any part that has 0 solid bodies (prevents emptying pure skeleton parts)
+End Class
+
+
+' ============================================================
+' MAIN ENTRY POINT
+' ============================================================
+Sub Main()
+    Logger.Start()
+    Logger.Section("STARTING AUTOMATED REVIT GEOMETRY CLEANUP")
+
+    Dim oApp As Inventor.Application = ThisApplication
+    Dim oAsmDoc As Inventor.AssemblyDocument = TryCast(oApp.ActiveDocument, Inventor.AssemblyDocument)
+
+    If oAsmDoc Is Nothing Then
+        MessageBox.Show("Please run this tool from an active Assembly (.iam) document.", "Revit Geometry Cleanup")
+        Exit Sub
+    End If
+
+    Logger.Info("Active Assembly: " & oAsmDoc.DisplayName)
+
+    ' 1. Collect all unique part documents in the assembly
+    Dim UniqueParts As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
+    CollectPartDocuments(oAsmDoc.ComponentDefinition.Occurrences, UniqueParts)
+    Logger.Info("Unique part documents found: " & UniqueParts.Count)
+
+    If UniqueParts.Count = 0 Then
+        If RevitCleanupConfig.ShowCompletionSummary Then
+            MessageBox.Show("No part components found in the active assembly.", "Revit Geometry Cleanup")
+        End If
+        SaveLogIfEnabled(oAsmDoc)
+        Exit Sub
+    End If
+
+    ' 2. Wrap entire cleanup in a single Undo Transaction and pause screen updates for speed
+    Dim oTrans As Inventor.Transaction = oApp.TransactionManager.StartTransaction(oAsmDoc, "Automated Revit Geometry Cleanup")
+    oApp.ScreenUpdating = False
+
+    Dim CleanedPartsCount As Integer = 0
+    Dim TotalGeoSetsRemoved As Integer = 0
+    Dim TotalWorkSurfacesRemoved As Integer = 0
+    Dim TotalSketchesRemoved As Integer = 0
+
+    Try
+        For Each Kvp In UniqueParts
+            Dim PartDoc As Inventor.PartDocument = Kvp.Value
+            If Not PartDoc.IsModifiable Then
+                Logger.Warning("Skipped read-only/Content Center part: " & PartDoc.DisplayName)
+                Continue For
+            End If
+
+            Dim GeoSetsRemoved As Integer = 0
+            Dim WorkSurfsRemoved As Integer = 0
+            Dim SketchesRemoved As Integer = 0
+
+            If CleanRevitPart(PartDoc, GeoSetsRemoved, WorkSurfsRemoved, SketchesRemoved) Then
+                CleanedPartsCount += 1
+                TotalGeoSetsRemoved += GeoSetsRemoved
+                TotalWorkSurfacesRemoved += WorkSurfsRemoved
+                TotalSketchesRemoved += SketchesRemoved
+            End If
+        Next
+
+        oAsmDoc.Update2(True)
+        oTrans.End()
+        oApp.ScreenUpdating = True
+        oApp.ActiveView.Update()
+
+        Logger.Section("CLEANUP SUMMARY")
+        Logger.Info("Parts cleaned: " & CleanedPartsCount)
+        Logger.Info("GEOSET / Non-solid bodies removed: " & TotalGeoSetsRemoved)
+        Logger.Info("WorkSurfaces removed: " & TotalWorkSurfacesRemoved)
+        Logger.Info("Wireframe sketches removed: " & TotalSketchesRemoved)
+
+        If RevitCleanupConfig.ShowCompletionSummary Then
+            Dim Msg As String = _
+                "Revit Geometry Cleanup Complete." & vbCrLf & vbCrLf & _
+                "• Parts cleaned: " & CleanedPartsCount & vbCrLf & _
+                "• GEOSET / non-solid bodies removed: " & TotalGeoSetsRemoved & vbCrLf & _
+                "• Work surfaces removed: " & TotalWorkSurfacesRemoved & vbCrLf & _
+                "• Wireframe sketches removed: " & TotalSketchesRemoved
+            MessageBox.Show(Msg, "Revit Geometry Cleanup")
+        End If
+
+    Catch ex As Exception
+        If oTrans IsNot Nothing Then Try : oTrans.Abort() : Catch : End Try
+        oApp.ScreenUpdating = True
+        Logger.Error("Cleanup failed: " & ex.Message)
+        MessageBox.Show("Error during Revit Geometry Cleanup: " & ex.Message, "Revit Geometry Cleanup")
+    End Try
+
+    SaveLogIfEnabled(oAsmDoc)
+End Sub
+
+
+' ============================================================
+' RECURSIVE ASSEMBLY PART COLLECTOR
+' ============================================================
+Sub CollectPartDocuments( _
+    Occurrences As Inventor.ComponentOccurrences, _
+    UniqueParts As System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument))
+
+    For Each Occ As Inventor.ComponentOccurrence In Occurrences
+        If Occ.Suppressed Then Continue For
+
+        If Occ.DefinitionDocumentType = Inventor.DocumentTypeEnum.kAssemblyDocumentObject Then
+            If RevitCleanupConfig.ScanSubassemblies Then
+                Dim SubAsm As Inventor.AssemblyDocument = TryCast(Occ.Definition.Document, Inventor.AssemblyDocument)
+                If SubAsm IsNot Nothing Then
+                    CollectPartDocuments(SubAsm.ComponentDefinition.Occurrences, UniqueParts)
+                End If
+            End If
+            Continue For
+        End If
+
+        Dim PartDoc As Inventor.PartDocument = TryCast(Occ.Definition.Document, Inventor.PartDocument)
+        If PartDoc Is Nothing Then Continue For
+
+        Dim Key As String = If(String.IsNullOrWhiteSpace(PartDoc.FullFileName), PartDoc.InternalName, PartDoc.FullFileName)
+        If Not UniqueParts.ContainsKey(Key) Then
+            UniqueParts.Add(Key, PartDoc)
+        End If
+    Next
+End Sub
+
+
+' ============================================================
+' PER-PART REVIT GEOSET & WIREFRAME CLEANUP
+' ============================================================
+Function CleanRevitPart( _
+    PartDoc As Inventor.PartDocument, _
+    ByRef GeoSetsRemoved As Integer, _
+    ByRef WorkSurfsRemoved As Integer, _
+    ByRef SketchesRemoved As Integer) As Boolean
+
+    GeoSetsRemoved = 0
+    WorkSurfsRemoved = 0
+    SketchesRemoved = 0
+
+    Dim PartDef As Inventor.PartComponentDefinition = PartDoc.ComponentDefinition
+    Dim PartModified As Boolean = False
+
+    ' Count solid bodies first so we never strip a part that has no physical solid geometry
+    Dim SolidCount As Integer = 0
+    For Each B As Inventor.SurfaceBody In PartDef.SurfaceBodies
+        If B IsNot Nothing AndAlso B.IsSolid Then SolidCount += 1
+    Next
+
+    If RevitCleanupConfig.RequireAtLeastOneSolidBody AndAlso SolidCount = 0 Then
+        Logger.Debug("Skipped (0 solid bodies): " & PartDoc.DisplayName)
+        Return False
+    End If
+
+    ' 1. Remove Non-Solid SurfaceBodies (this targets the GEOSET wireframe/surface bodies in Repaired Geometry)
+    If RevitCleanupConfig.DeleteNonSolidBodies Then
+        ' Iterate backwards because deleting a body modifies the SurfaceBodies collection
+        For i As Integer = PartDef.SurfaceBodies.Count To 1 Step -1
+            Dim Body As Inventor.SurfaceBody = PartDef.SurfaceBodies.Item(i)
+            If Body IsNot Nothing AndAlso Not Body.IsSolid Then
+                If TryDeleteNonSolidBody(PartDef, Body) Then
+                    GeoSetsRemoved += 1
+                    PartModified = True
+                    Logger.Info("Removed GEOSET / non-solid body '" & Body.Name & "' in " & PartDoc.DisplayName)
+                End If
+            End If
+        Next
+    End If
+
+    ' 2. Remove any remaining standalone WorkSurfaces
+    If RevitCleanupConfig.DeleteWorkSurfaces Then
+        For i As Integer = PartDef.WorkSurfaces.Count To 1 Step -1
+            Dim WS As Inventor.WorkSurface = PartDef.WorkSurfaces.Item(i)
+            If WS IsNot Nothing Then
+                Try
+                    WS.Delete()
+                    WorkSurfsRemoved += 1
+                    PartModified = True
+                    Logger.Info("Removed WorkSurface in " & PartDoc.DisplayName)
+                Catch ex As Exception
+                    Logger.Debug("Could not delete WorkSurface in " & PartDoc.DisplayName & ": " & ex.Message)
+                End Try
+            End If
+        Next
+    End If
+
+    ' 3. Remove imported 3D wireframe sketches
+    If RevitCleanupConfig.Delete3DSketches Then
+        For i As Integer = PartDef.Sketches3D.Count To 1 Step -1
+            Dim Sk3D As Inventor.Sketch3D = PartDef.Sketches3D.Item(i)
+            If Sk3D IsNot Nothing Then
+                Try
+                    Sk3D.Delete()
+                    SketchesRemoved += 1
+                    PartModified = True
+                Catch ex As Exception
+                    Logger.Debug("Could not delete 3D sketch in " & PartDoc.DisplayName & ": " & ex.Message)
+                End Try
+            End If
+        Next
+    End If
+
+    ' 4. Optional: Remove 2D sketches if enabled
+    If RevitCleanupConfig.Delete2DSketches Then
+        For i As Integer = PartDef.Sketches.Count To 1 Step -1
+            Dim Sk2D As Inventor.PlanarSketch = PartDef.Sketches.Item(i)
+            If Sk2D IsNot Nothing Then
+                Try
+                    Sk2D.Delete()
+                    SketchesRemoved += 1
+                    PartModified = True
+                Catch
+                End Try
+            End If
+        Next
+    End If
+
+    If PartModified Then
+        PartDoc.Update2(True)
+    End If
+
+    Return PartModified
+End Function
+
+' Handles deleting non-solid GEOSET bodies regardless of whether they sit inside
+' Repaired Geometry (NonParametricBaseFeature) or as a standalone WorkSurface
+Function TryDeleteNonSolidBody(PartDef As Inventor.PartComponentDefinition, Body As Inventor.SurfaceBody) As Boolean
+    ' Attempt 1: Check if the non-solid body is owned by a NonParametricBaseFeature (standard Revit import)
+    ' whose bodies are ALL non-solid—if so, deleting the feature removes the entire Repaired Geometry GEOSET node cleanly.
+    Try
+        For Each BaseFeat As Inventor.NonParametricBaseFeature In PartDef.Features.NonParametricBaseFeatures
+            Dim OwnsTarget As Boolean = False
+            Dim AllNonSolid As Boolean = True
+
+            For Each FeatBody As Inventor.SurfaceBody In BaseFeat.SurfaceBodies
+                If FeatBody Is Body Then OwnsTarget = True
+                If FeatBody.IsSolid Then AllNonSolid = False
+            Next
+
+            If OwnsTarget AndAlso AllNonSolid Then
+                BaseFeat.Delete()
+                Return True
+            End If
+        Next
+    Catch
+    End Try
+
+    ' Attempt 2: Direct SurfaceBody.Delete() (works for repaired/composite surface bodies)
+    Try
+        Body.Delete()
+        Return True
+    Catch
+    End Try
+
+    ' Attempt 3: Delete via DeleteFaceFeatures (Void/Heal off) if the body is locked inside a multi-body base feature
+    Try
+        Dim FaceCol As Inventor.FaceCollection = ThisApplication.TransientObjects.CreateFaceCollection()
+        For Each F As Inventor.Face In Body.Faces
+            FaceCol.Add(F)
+        Next
+        If FaceCol.Count > 0 Then
+            PartDef.Features.DeleteFaceFeatures.Add(FaceCol, False)
+            Return True
+        End If
+    Catch
+    End Try
+
+    Return False
+End Function
+
+
+' ============================================================
+' SILENT FILE LOGGER
+' ============================================================
+Sub SaveLogIfEnabled(AssemblyDoc As Inventor.AssemblyDocument)
+    If Not RevitCleanupConfig.EnableDiagnosticLog Then Exit Sub
+    Try
+        Dim Folder As String = If(AssemblyDoc IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(AssemblyDoc.FullFileName), _
+                                  System.IO.Path.GetDirectoryName(AssemblyDoc.FullFileName), _
+                                  System.IO.Path.GetTempPath())
+        Dim BaseName As String = If(AssemblyDoc IsNot Nothing, _
+                                    System.IO.Path.GetFileNameWithoutExtension(AssemblyDoc.FullFileName), _
+                                    "RevitCleanup")
+        Dim LogPath As String = System.IO.Path.Combine(Folder, BaseName & "_RevitCleanup_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".log")
+        System.IO.File.WriteAllText(LogPath, Logger.GetText())
+    Catch
+    End Try
+End Sub
+
+Class Logger
+    Private Shared Lines As New System.Collections.Generic.List(Of String)
+
+    Public Shared Sub Start()
+        Lines.Clear()
+        If RevitCleanupConfig.EnableDiagnosticLog Then Lines.Add("REVIT GEOMETRY CLEANUP LOG - " & DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"))
+    End Sub
+
+    Public Shared Sub Section(Title As String)
+        If RevitCleanupConfig.EnableDiagnosticLog Then Lines.Add(vbCrLf & "--- " & Title & " ---")
+    End Sub
+
+    Public Shared Sub Info(Msg As String) : Log("INFO", Msg) : End Sub
+    Public Shared Sub Warning(Msg As String) : Log("WARNING", Msg) : End Sub
+    Public Shared Sub [Error](Msg As String) : Log("ERROR", Msg) : End Sub
+    Public Shared Sub Debug(Msg As String) : Log("DEBUG", Msg) : End Sub
+
+    Private Shared Sub Log(Level As String, Msg As String)
+        If RevitCleanupConfig.EnableDiagnosticLog Then
+            Lines.Add(String.Format("[{0}] {1,-9} {2}", DateTime.Now.ToString("HH:mm:ss"), "[" & Level & "]", Msg))
+        End If
+    End Sub
+
+    Public Shared Function GetText() As String
+        Return String.Join(vbCrLf, Lines)
+    End Function
+End Class
