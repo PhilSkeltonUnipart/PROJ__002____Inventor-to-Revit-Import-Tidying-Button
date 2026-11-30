@@ -1,13 +1,11 @@
 ' ============================================================
-' AUTOMATED REVIT GEOMETRY CLEANUP (V0.1.0)
+' AUTOMATED REVIT GEOMETRY CLEANUP (v1.1 - Preserves Surface Tubes)
 '
 ' Purpose:
-'   - Scans the active Inventor assembly (and nested subassemblies)
-'   - Identifies imported Revit parts containing "Repaired Geometry" /
-'     non-solid GEOSET wireframe & surface bodies (Body.IsSolid = False)
-'   - Deletes non-solid GEOSET bodies, WorkSurfaces, and 3D wireframe
-'     sketches while preserving all physical Solid Bodies (Body.IsSolid = True)
-'   - Wraps changes in an Undo transaction without auto-saving files
+'   - Removes unwanted Revit "Repaired Geometry" / "GEOSET" wireframes
+'     and 3D reference sketches across the active assembly.
+'   - Explicitly PRESERVES physical solid bodies AND legitimate
+'     non-solid physical surface shells (such as open-ended tubes).
 ' ============================================================
 
 Option Explicit On
@@ -22,13 +20,14 @@ Class RevitCleanupConfig
     Public Shared ScanSubassemblies As Boolean = True          ' True = recursively cleans parts inside subassemblies
 
     ' --- Cleanup Targets ---
-    Public Shared DeleteNonSolidBodies As Boolean = True       ' Deletes GEOSET wireframes & non-solid surface bodies (IsSolid = False)
-    Public Shared DeleteWorkSurfaces As Boolean = True         ' Deletes unconsumed WorkSurfaces / Repaired surface nodes
-    Public Shared Delete3DSketches As Boolean = True           ' Deletes imported 3D wireframe sketches (Sketches3D)
-    Public Shared Delete2DSketches As Boolean = False          ' False by default so native feature sketches aren't touched
+    Public Shared DeleteGeoSetsAndRepairedOnly As Boolean = True ' True = ONLY deletes bodies named "GEOSET" or inside "Repaired Geometry"
+    Public Shared DeleteZeroAreaWireBodies As Boolean = True    ' True = deletes 1D wireframe bodies (0 faces / 0 surface area)
+    Public Shared PreserveSurfaceShellsWithArea As Boolean = True ' True = NEVER deletes non-solid bodies that have real surface area (like tubes)
+    Public Shared Delete3DSketches As Boolean = True            ' Deletes imported 3D wireframe sketches (Sketches3D)
+    Public Shared Delete2DSketches As Boolean = False           ' False by default so native feature sketches aren't touched
 
     ' --- Safety Guards ---
-    Public Shared RequireAtLeastOneSolidBody As Boolean = True ' Skips any part that has 0 solid bodies (prevents emptying pure skeleton parts)
+    Public Shared MinimumPhysicalSurfaceAreaCM2 As Double = 0.01 ' Any non-solid body with area >= 1 mm² (0.01 cm²) is treated as physical geometry
 End Class
 
 
@@ -37,7 +36,7 @@ End Class
 ' ============================================================
 Sub Main()
     Logger.Start()
-    Logger.Section("STARTING AUTOMATED REVIT GEOMETRY CLEANUP")
+    Logger.Section("STARTING AUTOMATED REVIT GEOMETRY CLEANUP (v1.1)")
 
     Dim oApp As Inventor.Application = ThisApplication
     Dim oAsmDoc As Inventor.AssemblyDocument = TryCast(oApp.ActiveDocument, Inventor.AssemblyDocument)
@@ -46,8 +45,6 @@ Sub Main()
         MessageBox.Show("Please run this tool from an active Assembly (.iam) document.", "Revit Geometry Cleanup")
         Exit Sub
     End If
-
-    Logger.Info("Active Assembly: " & oAsmDoc.DisplayName)
 
     ' 1. Collect all unique part documents in the assembly
     Dim UniqueParts As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
@@ -68,8 +65,8 @@ Sub Main()
 
     Dim CleanedPartsCount As Integer = 0
     Dim TotalGeoSetsRemoved As Integer = 0
-    Dim TotalWorkSurfacesRemoved As Integer = 0
     Dim TotalSketchesRemoved As Integer = 0
+    Dim PreservedSurfaceShellsCount As Integer = 0
 
     Try
         For Each Kvp In UniqueParts
@@ -80,15 +77,15 @@ Sub Main()
             End If
 
             Dim GeoSetsRemoved As Integer = 0
-            Dim WorkSurfsRemoved As Integer = 0
             Dim SketchesRemoved As Integer = 0
+            Dim ShellsPreserved As Integer = 0
 
-            If CleanRevitPart(PartDoc, GeoSetsRemoved, WorkSurfsRemoved, SketchesRemoved) Then
+            If CleanRevitPart(PartDoc, GeoSetsRemoved, SketchesRemoved, ShellsPreserved) Then
                 CleanedPartsCount += 1
                 TotalGeoSetsRemoved += GeoSetsRemoved
-                TotalWorkSurfacesRemoved += WorkSurfsRemoved
                 TotalSketchesRemoved += SketchesRemoved
             End If
+            PreservedSurfaceShellsCount += ShellsPreserved
         Next
 
         oAsmDoc.Update2(True)
@@ -98,16 +95,16 @@ Sub Main()
 
         Logger.Section("CLEANUP SUMMARY")
         Logger.Info("Parts cleaned: " & CleanedPartsCount)
-        Logger.Info("GEOSET / Non-solid bodies removed: " & TotalGeoSetsRemoved)
-        Logger.Info("WorkSurfaces removed: " & TotalWorkSurfacesRemoved)
+        Logger.Info("GEOSET / wireframe bodies removed: " & TotalGeoSetsRemoved)
+        Logger.Info("Physical surface shells preserved: " & PreservedSurfaceShellsCount)
         Logger.Info("Wireframe sketches removed: " & TotalSketchesRemoved)
 
         If RevitCleanupConfig.ShowCompletionSummary Then
             Dim Msg As String = _
                 "Revit Geometry Cleanup Complete." & vbCrLf & vbCrLf & _
                 "• Parts cleaned: " & CleanedPartsCount & vbCrLf & _
-                "• GEOSET / non-solid bodies removed: " & TotalGeoSetsRemoved & vbCrLf & _
-                "• Work surfaces removed: " & TotalWorkSurfacesRemoved & vbCrLf & _
+                "• GEOSET / wireframe bodies removed: " & TotalGeoSetsRemoved & vbCrLf & _
+                "• Physical surface shells preserved (e.g. tubes): " & PreservedSurfaceShellsCount & vbCrLf & _
                 "• Wireframe sketches removed: " & TotalSketchesRemoved
             MessageBox.Show(Msg, "Revit Geometry Cleanup")
         End If
@@ -160,60 +157,61 @@ End Sub
 Function CleanRevitPart( _
     PartDoc As Inventor.PartDocument, _
     ByRef GeoSetsRemoved As Integer, _
-    ByRef WorkSurfsRemoved As Integer, _
-    ByRef SketchesRemoved As Integer) As Boolean
+    ByRef SketchesRemoved As Integer, _
+    ByRef ShellsPreserved As Integer) As Boolean
 
     GeoSetsRemoved = 0
-    WorkSurfsRemoved = 0
     SketchesRemoved = 0
+    ShellsPreserved = 0
 
     Dim PartDef As Inventor.PartComponentDefinition = PartDoc.ComponentDefinition
     Dim PartModified As Boolean = False
 
-    ' Count solid bodies first so we never strip a part that has no physical solid geometry
-    Dim SolidCount As Integer = 0
-    For Each B As Inventor.SurfaceBody In PartDef.SurfaceBodies
-        If B IsNot Nothing AndAlso B.IsSolid Then SolidCount += 1
+    ' Find any body names listed inside a "Repaired Geometry" browser node in this part
+    Dim RepairedNodeBodyNames As System.Collections.Generic.HashSet(Of String) = GetRepairedGeometryNodeItems(PartDoc)
+
+    ' 1. Inspect SurfaceBodies (iterate backwards for safe deletion)
+    For i As Integer = PartDef.SurfaceBodies.Count To 1 Step -1
+        Dim Body As Inventor.SurfaceBody = PartDef.SurfaceBodies.Item(i)
+        If Body Is Nothing OrElse Body.IsSolid Then Continue For
+
+        ' Compute total surface area of the non-solid body (in cm²)
+        Dim TotalAreaCM2 As Double = GetBodySurfaceAreaCM2(Body)
+        Dim IsNamedGeoSet As Boolean = Body.Name.IndexOf("GEOSET", StringComparison.OrdinalIgnoreCase) >= 0
+        Dim IsInRepairedNode As Boolean = RepairedNodeBodyNames.Contains(Body.Name)
+        Dim IsZeroAreaWire As Boolean = (Body.Faces.Count = 0) OrElse (TotalAreaCM2 < RevitCleanupConfig.MinimumPhysicalSurfaceAreaCM2)
+
+        ' Decide whether this non-solid body is an unwanted GEOSET/wireframe or a physical surface shell (like a tube)
+        Dim ShouldDelete As Boolean = False
+
+        If IsNamedGeoSet OrElse IsInRepairedNode Then
+            ' Explicitly named GEOSET or inside "Repaired Geometry" folder -> safe to delete
+            ShouldDelete = True
+        ElseIf RevitCleanupConfig.DeleteZeroAreaWireBodies AndAlso IsZeroAreaWire Then
+            ' Pure 1D wireframe curve with no surface area -> safe to delete
+            ShouldDelete = True
+        ElseIf Not RevitCleanupConfig.DeleteGeoSetsAndRepairedOnly AndAlso Not RevitCleanupConfig.PreserveSurfaceShellsWithArea Then
+            ShouldDelete = True
+        End If
+
+        ' Extra safety override: never delete a non-solid body with real surface area unless it was explicitly named GEOSET / in Repaired Geometry
+        If RevitCleanupConfig.PreserveSurfaceShellsWithArea AndAlso Not IsNamedGeoSet AndAlso Not IsInRepairedNode AndAlso Not IsZeroAreaWire Then
+            ShouldDelete = False
+        End If
+
+        If ShouldDelete Then
+            If TryDeleteNonSolidBody(PartDef, Body) Then
+                GeoSetsRemoved += 1
+                PartModified = True
+                Logger.Info("Removed GEOSET/wireframe '" & Body.Name & "' in " & PartDoc.DisplayName)
+            End If
+        Else
+            ShellsPreserved += 1
+            Logger.Debug("Preserved non-solid physical shell '" & Body.Name & "' (Area: " & Math.Round(TotalAreaCM2, 2) & " cm²) in " & PartDoc.DisplayName)
+        End If
     Next
 
-    If RevitCleanupConfig.RequireAtLeastOneSolidBody AndAlso SolidCount = 0 Then
-        Logger.Debug("Skipped (0 solid bodies): " & PartDoc.DisplayName)
-        Return False
-    End If
-
-    ' 1. Remove Non-Solid SurfaceBodies (this targets the GEOSET wireframe/surface bodies in Repaired Geometry)
-    If RevitCleanupConfig.DeleteNonSolidBodies Then
-        ' Iterate backwards because deleting a body modifies the SurfaceBodies collection
-        For i As Integer = PartDef.SurfaceBodies.Count To 1 Step -1
-            Dim Body As Inventor.SurfaceBody = PartDef.SurfaceBodies.Item(i)
-            If Body IsNot Nothing AndAlso Not Body.IsSolid Then
-                If TryDeleteNonSolidBody(PartDef, Body) Then
-                    GeoSetsRemoved += 1
-                    PartModified = True
-                    Logger.Info("Removed GEOSET / non-solid body '" & Body.Name & "' in " & PartDoc.DisplayName)
-                End If
-            End If
-        Next
-    End If
-
-    ' 2. Remove any remaining standalone WorkSurfaces
-    If RevitCleanupConfig.DeleteWorkSurfaces Then
-        For i As Integer = PartDef.WorkSurfaces.Count To 1 Step -1
-            Dim WS As Inventor.WorkSurface = PartDef.WorkSurfaces.Item(i)
-            If WS IsNot Nothing Then
-                Try
-                    WS.Delete()
-                    WorkSurfsRemoved += 1
-                    PartModified = True
-                    Logger.Info("Removed WorkSurface in " & PartDoc.DisplayName)
-                Catch ex As Exception
-                    Logger.Debug("Could not delete WorkSurface in " & PartDoc.DisplayName & ": " & ex.Message)
-                End Try
-            End If
-        Next
-    End If
-
-    ' 3. Remove imported 3D wireframe sketches
+    ' 2. Remove imported 3D wireframe sketches
     If RevitCleanupConfig.Delete3DSketches Then
         For i As Integer = PartDef.Sketches3D.Count To 1 Step -1
             Dim Sk3D As Inventor.Sketch3D = PartDef.Sketches3D.Item(i)
@@ -222,14 +220,13 @@ Function CleanRevitPart( _
                     Sk3D.Delete()
                     SketchesRemoved += 1
                     PartModified = True
-                Catch ex As Exception
-                    Logger.Debug("Could not delete 3D sketch in " & PartDoc.DisplayName & ": " & ex.Message)
+                Catch
                 End Try
             End If
         Next
     End If
 
-    ' 4. Optional: Remove 2D sketches if enabled
+    ' 3. Optional: Remove 2D sketches if enabled
     If RevitCleanupConfig.Delete2DSketches Then
         For i As Integer = PartDef.Sketches.Count To 1 Step -1
             Dim Sk2D As Inventor.PlanarSketch = PartDef.Sketches.Item(i)
@@ -251,11 +248,43 @@ Function CleanRevitPart( _
     Return PartModified
 End Function
 
-' Handles deleting non-solid GEOSET bodies regardless of whether they sit inside
-' Repaired Geometry (NonParametricBaseFeature) or as a standalone WorkSurface
+' Scans the part's Model Browser for the "Repaired Geometry" folder and collects its child item names
+Function GetRepairedGeometryNodeItems(PartDoc As Inventor.PartDocument) As System.Collections.Generic.HashSet(Of String)
+    Dim Names As New System.Collections.Generic.HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    Try
+        Dim ModelPane As Inventor.BrowserPane = PartDoc.BrowserPanes.Item("Model")
+        If ModelPane Is Nothing OrElse ModelPane.TopNode Is Nothing Then Return Names
+
+        For Each Node As Inventor.BrowserNode In ModelPane.TopNode.BrowserNodes
+            If Node.BrowserNodeDefinition IsNot Nothing AndAlso _
+               Node.BrowserNodeDefinition.Label.IndexOf("Repaired Geometry", StringComparison.OrdinalIgnoreCase) >= 0 Then
+                For Each ChildNode As Inventor.BrowserNode In Node.BrowserNodes
+                    If ChildNode.BrowserNodeDefinition IsNot Nothing Then
+                        Names.Add(ChildNode.BrowserNodeDefinition.Label.Trim())
+                    End If
+                Next
+            End If
+        Next
+    Catch
+    End Try
+    Return Names
+End Function
+
+Function GetBodySurfaceAreaCM2(Body As Inventor.SurfaceBody) As Double
+    Dim TotalArea As Double = 0
+    Try
+        For Each F As Inventor.Face In Body.Faces
+            If F IsNot Nothing Then
+                TotalArea += F.Evaluator.Area
+            End If
+        Next
+    Catch
+    End Try
+    Return TotalArea
+End Function
+
 Function TryDeleteNonSolidBody(PartDef As Inventor.PartComponentDefinition, Body As Inventor.SurfaceBody) As Boolean
-    ' Attempt 1: Check if the non-solid body is owned by a NonParametricBaseFeature (standard Revit import)
-    ' whose bodies are ALL non-solid—if so, deleting the feature removes the entire Repaired Geometry GEOSET node cleanly.
+    ' Attempt 1: Delete owning NonParametricBaseFeature if all its bodies are non-solid
     Try
         For Each BaseFeat As Inventor.NonParametricBaseFeature In PartDef.Features.NonParametricBaseFeatures
             Dim OwnsTarget As Boolean = False
@@ -274,14 +303,14 @@ Function TryDeleteNonSolidBody(PartDef As Inventor.PartComponentDefinition, Body
     Catch
     End Try
 
-    ' Attempt 2: Direct SurfaceBody.Delete() (works for repaired/composite surface bodies)
+    ' Attempt 2: Direct SurfaceBody.Delete()
     Try
         Body.Delete()
         Return True
     Catch
     End Try
 
-    ' Attempt 3: Delete via DeleteFaceFeatures (Void/Heal off) if the body is locked inside a multi-body base feature
+    ' Attempt 3: DeleteFaceFeatures fallback
     Try
         Dim FaceCol As Inventor.FaceCollection = ThisApplication.TransientObjects.CreateFaceCollection()
         For Each F As Inventor.Face In Body.Faces
